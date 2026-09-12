@@ -1,0 +1,8 @@
+.env
+.bot.lock
+.venv/
+__pycache__/
+*.py[cod]
+*.sqlite3
+bot_data_backup_*.sqlite3
+
