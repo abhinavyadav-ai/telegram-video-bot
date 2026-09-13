@@ -494,13 +494,14 @@ def admin_menu() -> InlineKeyboardMarkup:
     return kb([[b("📊 Dashboard", "admin:dashboard"), b("👥 Users", "admin:users")], [b("📊 Analytics", "admin:analytics:all")], [b("📦 Products", "admin:products"), b("💰 Pricing", "admin:pricing")], [b("🔗 Video Links", "admin:links"), b("💳 Payments", "admin:payment_settings")], [b("📥 Pending", "admin:pending"), b("🧾 Transactions", "admin:transactions")], [b("🎟️ Coupons", "admin:coupons"), b("🔥 Offers", "admin:offers")], [b("🎁 Referrals", "admin:referrals"), b("🔐 Access Control", "admin:access")], [b("📢 Broadcast", "admin:broadcast")], [b("🎁 Demo Settings", "admin:demo_settings")], [b("⚙️ Settings", "admin:settings"), b("💾 Backup", "admin:backup")], [b("⬅️ Back to Menu", "menu")]])
 
 
-async def edit(callback: CallbackQuery, text: str, keyboard: InlineKeyboardMarkup) -> None:
-    try:
-        await callback.answer()
-    except TelegramBadRequest as error:
-        if "query is too old" not in str(error).lower() and "query id is invalid" not in str(error).lower():
-            raise
-        log.info("Ignoring expired callback query")
+async def edit(callback: CallbackQuery, text: str, keyboard: InlineKeyboardMarkup, *, answer: bool = True) -> None:
+    if answer:
+        try:
+            await callback.answer()
+        except TelegramBadRequest as error:
+            if "query is too old" not in str(error).lower() and "query id is invalid" not in str(error).lower():
+                raise
+            log.info("Ignoring expired callback query")
     if not callback.message or not isinstance(callback.message, Message):
         return
     try:
@@ -602,8 +603,18 @@ def upi_redirect_url(payment_id: int) -> str:
     return f"{UPI_REDIRECT_BASE_URL.rstrip('/')}/{payment_id}"
 
 
-def payment_options_markup(uri: str, payment_id: int, product_slug: str) -> InlineKeyboardMarkup:
-    return kb([[url_button("💳 Pay with UPI", uri)], [b("📱 Scan QR Code", f"payment:qr:{payment_id}")], [b("⬅️ Back", f"product:{product_slug}")]])
+def payment_options_markup(payment_id: int, product_slug: str) -> InlineKeyboardMarkup:
+    """Build controls for one persisted payment attempt.
+
+    The HTTPS URL intentionally resolves through ``upi_redirect`` to the native
+    ``upi://pay`` URI. Telegram does not accept custom URI schemes in inline
+    button URLs directly.
+    """
+    return kb([
+        [url_button("💳 Pay with UPI", upi_redirect_url(payment_id))],
+        [b("📷 Scan QR", f"payment:qr:{payment_id}")],
+        [b("⬅️ Back", f"product:{product_slug}")],
+    ])
 
 
 def payment_id_from_callback(data: str) -> int | None:
@@ -978,22 +989,51 @@ async def buy_callback(callback: CallbackQuery) -> None:
     if maintenance_enabled() and not admin(callback.from_user.id if callback.from_user else None):
         await callback.answer("🛠️ Bot is temporarily under maintenance.", show_alert=True)
         return
+    if not callback.from_user:
+        await callback.answer("Unable to start payment. Please try again.", show_alert=True)
+        return
     try:
-        product_id = int((callback.data or "").split(":")[1])
-    except (IndexError, ValueError):
+        prefix, raw_product_id = (callback.data or "").split(":", 1)
+        if prefix != "buy":
+            raise ValueError("unexpected callback prefix")
+        product_id = int(raw_product_id)
+    except (ValueError, TypeError):
         await callback.answer("Product unavailable.", show_alert=True)
         return
     item = get_product(product_id)
     if not item or not item["is_active"]:
         await callback.answer("Product unavailable.", show_alert=True)
         return
-    payment_id = create_manual_payment_attempt(callback.from_user.id, callback.from_user.username, item)
-    record_analytics("payment_attempt", item["product_id"], callback.from_user.id, payment_id, float(item["price"]))
-    with connection() as conn:
-        payment = conn.execute("SELECT amount,upi_id_snapshot FROM payments WHERE payment_id=? AND user_id=?", (payment_id, callback.from_user.id)).fetchone()
-    uri = upi_uri(payment["upi_id_snapshot"], float(payment["amount"]), payment_id, item["product_name"])
-    text = f"{item['product_name']}\n\n💰 Price: {money(payment['amount'])}\n\n💳 UPI ID: {payment['upi_id_snapshot']}\n👤 UPI Name: {upi_name_value()}\n\n{get_setting('payment_instructions')}"
-    await edit(callback, text + "\n\nChoose payment method:", payment_options_markup(upi_redirect_url(payment_id), payment_id, item["slug"]))
+    try:
+        payment_id = create_manual_payment_attempt(callback.from_user.id, callback.from_user.username, item)
+        record_analytics("payment_attempt", item["product_id"], callback.from_user.id, payment_id, float(item["price"]))
+        with connection() as conn:
+            payment = conn.execute(
+                "SELECT amount,upi_id_snapshot FROM payments WHERE payment_id=? AND user_id=?",
+                (payment_id, callback.from_user.id),
+            ).fetchone()
+        if not payment:
+            raise LookupError(f"new payment {payment_id} was not found")
+
+        # Acknowledge before editing so Telegram never leaves the Buy Now button spinning.
+        await callback.answer()
+        text = (
+            f"{item['product_name']}\n\n💰 Price: {money(payment['amount'])}"
+            f"\n\n💳 UPI ID: {payment['upi_id_snapshot']}\n👤 UPI Name: {upi_name_value()}"
+            f"\n\n{get_setting('payment_instructions')}\n\nChoose payment method:"
+        )
+        await edit(callback, text, payment_options_markup(payment_id, item["slug"]), answer=False)
+    except Exception:
+        log.exception(
+            "Buy Now callback failed: user=%s product=%s callback_data=%r",
+            callback.from_user.id,
+            product_id,
+            callback.data,
+        )
+        try:
+            await callback.answer("Unable to start payment. Please try again.", show_alert=True)
+        except TelegramBadRequest:
+            pass
 
 
 @dp.callback_query(F.data.startswith("payment:submit:"))
@@ -1013,7 +1053,6 @@ async def payment_qr(callback: CallbackQuery) -> None:
     if not payment or payment["status"] != "PENDING":
         await callback.answer("Payment attempt unavailable.", show_alert=True)
         return
-    uri = upi_uri(payment["upi_id_snapshot"], float(payment["amount"]), payment_id, payment["product_name"])
     await callback.answer()
     if callback.message:
         await callback.message.answer_photo(

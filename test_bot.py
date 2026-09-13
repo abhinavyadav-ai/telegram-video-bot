@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import bot
 
@@ -219,11 +219,54 @@ class BotSecurityTests(unittest.TestCase):
         self.assertIn("tr=VH42", uri)
 
     def test_payment_options_use_url_for_upi_and_callback_for_qr(self) -> None:
-        redirect = bot.upi_redirect_url(42)
-        keyboard = bot.payment_options_markup(redirect, 42, "premium")
+        keyboard = bot.payment_options_markup(42, "premium")
         self.assertTrue(keyboard.inline_keyboard[0][0].url.startswith(("http://", "https://")))
         self.assertIsNone(keyboard.inline_keyboard[0][0].callback_data)
         self.assertEqual(keyboard.inline_keyboard[1][0].callback_data, "payment:qr:42")
+        self.assertEqual(keyboard.inline_keyboard[1][0].text, "📷 Scan QR")
+        self.assertEqual(keyboard.inline_keyboard[2][0].callback_data, "product:premium")
+
+    def test_buy_now_creates_pending_payment_for_the_selected_product(self) -> None:
+        product = bot.catalogue_products()[1]
+        with bot.connection() as conn:
+            conn.execute("UPDATE products SET price=? WHERE product_id=?", (247.5, product["product_id"]))
+        callback = SimpleNamespace(
+            data=f"buy:{product['product_id']}",
+            from_user=SimpleNamespace(id=777, username="buyer"),
+            answer=AsyncMock(),
+            message=SimpleNamespace(),
+        )
+        with patch("bot.edit", new_callable=AsyncMock) as edit_mock:
+            asyncio.run(bot.buy_callback(callback))
+
+        callback.answer.assert_awaited_once_with()
+        edit_mock.assert_awaited_once()
+        _, text, markup = edit_mock.await_args.args
+        self.assertIn(bot.money(247.5), text)
+        self.assertEqual(markup.inline_keyboard[0][0].text, "💳 Pay with UPI")
+        self.assertEqual(markup.inline_keyboard[1][0].text, "📷 Scan QR")
+        payment_id = int(markup.inline_keyboard[1][0].callback_data.rsplit(":", 1)[1])
+        with bot.connection() as conn:
+            payment = conn.execute(
+                "SELECT product_id,amount,status,upi_id_snapshot FROM payments WHERE payment_id=?",
+                (payment_id,),
+            ).fetchone()
+        self.assertEqual(payment["product_id"], product["product_id"])
+        self.assertEqual(payment["amount"], 247.5)
+        self.assertEqual(payment["status"], "PENDING")
+        self.assertTrue(markup.inline_keyboard[0][0].url.endswith(f"/{payment_id}"))
+
+    def test_buy_now_rejects_missing_product_id_without_creating_payment(self) -> None:
+        callback = SimpleNamespace(
+            data="buy:not-a-product",
+            from_user=SimpleNamespace(id=777, username="buyer"),
+            answer=AsyncMock(),
+            message=SimpleNamespace(),
+        )
+        asyncio.run(bot.buy_callback(callback))
+        callback.answer.assert_awaited_once_with("Product unavailable.", show_alert=True)
+        with bot.connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0], 0)
 
     def test_manual_attempt_snapshots_price_and_upi(self) -> None:
         bot.set_setting("upi_id", "newupi@bank")
