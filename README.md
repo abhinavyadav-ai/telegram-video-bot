@@ -67,9 +67,9 @@ the current UPI ID and amount, so changing settings does not alter pending
 payments. The bot generates a fresh encoded UPI URI and QR image for each new
 payment attempt.
 
-Telegram rejects custom `upi://` protocols directly in inline-button URLs. The
-button therefore opens `PAYMENT_UPI_REDIRECT_BASE_URL`; the server redirects to
-the exact snapshot-based `upi://` URI. Use a public HTTPS URL for production.
+The bot generates Google Pay, PhonePe, Paytm, and generic UPI intent buttons
+from the exact same snapshot-based `upi://` URI used for the QR code. The
+generic UPI option is the Android fallback when a specific app is unavailable.
 
 ## Demo Channel configuration
 

@@ -218,13 +218,18 @@ class BotSecurityTests(unittest.TestCase):
         self.assertIn("cu=INR", uri)
         self.assertIn("tr=VH42", uri)
 
-    def test_payment_options_use_url_for_upi_and_callback_for_qr(self) -> None:
+    def test_payment_options_use_direct_intents_and_callback_for_qr(self) -> None:
         keyboard = bot.payment_options_markup(42, "premium")
-        self.assertTrue(keyboard.inline_keyboard[0][0].url.startswith(("http://", "https://")))
-        self.assertIsNone(keyboard.inline_keyboard[0][0].callback_data)
-        self.assertEqual(keyboard.inline_keyboard[1][0].callback_data, "payment:qr:42")
-        self.assertEqual(keyboard.inline_keyboard[1][0].text, "📷 Scan QR")
-        self.assertEqual(keyboard.inline_keyboard[2][0].callback_data, "product:premium")
+        urls = [row[0].url for row in keyboard.inline_keyboard[:4]]
+        self.assertTrue(urls[0].startswith("tez://upi/pay?"))
+        self.assertTrue(urls[1].startswith("phonepe://pay?"))
+        self.assertTrue(urls[2].startswith("paytmmp://pay?"))
+        self.assertTrue(urls[3].startswith("upi://pay?"))
+        self.assertNotIn("127.0.0.1", "".join(urls))
+        self.assertEqual(keyboard.inline_keyboard[4][0].callback_data, "payment:qr:42")
+        self.assertEqual(keyboard.inline_keyboard[4][0].text, "📷 Scan QR")
+        self.assertEqual(keyboard.inline_keyboard[5][0].callback_data, "payment:paid:42")
+        self.assertEqual(keyboard.inline_keyboard[6][0].callback_data, "product:premium")
 
     def test_buy_now_creates_pending_payment_for_the_selected_product(self) -> None:
         product = bot.catalogue_products()[1]
@@ -243,9 +248,10 @@ class BotSecurityTests(unittest.TestCase):
         edit_mock.assert_awaited_once()
         _, text, markup = edit_mock.await_args.args
         self.assertIn(bot.money(247.5), text)
-        self.assertEqual(markup.inline_keyboard[0][0].text, "💳 Pay with UPI")
-        self.assertEqual(markup.inline_keyboard[1][0].text, "📷 Scan QR")
-        payment_id = int(markup.inline_keyboard[1][0].callback_data.rsplit(":", 1)[1])
+        self.assertEqual(markup.inline_keyboard[0][0].text, "🟢 Google Pay / UPI Intent")
+        self.assertEqual(markup.inline_keyboard[4][0].text, "📷 Scan QR")
+        self.assertEqual(markup.inline_keyboard[5][0].callback_data, f"payment:paid:{int(markup.inline_keyboard[5][0].callback_data.rsplit(':', 1)[1])}")
+        payment_id = int(markup.inline_keyboard[4][0].callback_data.rsplit(":", 1)[1])
         with bot.connection() as conn:
             payment = conn.execute(
                 "SELECT product_id,amount,status,upi_id_snapshot FROM payments WHERE payment_id=?",
@@ -254,7 +260,9 @@ class BotSecurityTests(unittest.TestCase):
         self.assertEqual(payment["product_id"], product["product_id"])
         self.assertEqual(payment["amount"], 247.5)
         self.assertEqual(payment["status"], "PENDING")
-        self.assertTrue(markup.inline_keyboard[0][0].url.endswith(f"/{payment_id}"))
+        self.assertTrue(markup.inline_keyboard[0][0].url.startswith("tez://upi/pay?"))
+        self.assertIn("am=247.5", markup.inline_keyboard[0][0].url)
+        self.assertNotIn("127.0.0.1", markup.inline_keyboard[0][0].url)
 
     def test_buy_now_rejects_missing_product_id_without_creating_payment(self) -> None:
         callback = SimpleNamespace(

@@ -33,7 +33,6 @@ GATEWAY_API_KEY = os.getenv("PAYMENT_GATEWAY_API_KEY", "")
 GATEWAY_WEBHOOK_SECRET = os.getenv("PAYMENT_GATEWAY_WEBHOOK_SECRET", "")
 WEBHOOK_HOST = os.getenv("PAYMENT_WEBHOOK_HOST", "127.0.0.1")
 WEBHOOK_PORT = int(os.getenv("PAYMENT_WEBHOOK_PORT", "8080"))
-UPI_REDIRECT_BASE_URL = os.getenv("PAYMENT_UPI_REDIRECT_BASE_URL", "http://127.0.0.1:8080/upi")
 try:
     ADMIN_ID = int(os.getenv("ADMIN_ID", ""))
 except ValueError:
@@ -598,21 +597,31 @@ def url_button(text: str, url: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, url=url)
 
 
-def upi_redirect_url(payment_id: int) -> str:
-    """Return an HTTPS/http Telegram-compatible URL that redirects to the UPI URI."""
-    return f"{UPI_REDIRECT_BASE_URL.rstrip('/')}/{payment_id}"
-
-
-def payment_options_markup(payment_id: int, product_slug: str) -> InlineKeyboardMarkup:
-    """Build controls for one persisted payment attempt.
-
-    The HTTPS URL intentionally resolves through ``upi_redirect`` to the native
-    ``upi://pay`` URI. Telegram does not accept custom URI schemes in inline
-    button URLs directly.
-    """
+def payment_options_markup(payment_id: int, product_slug: str, payment_uri: str | None = None) -> InlineKeyboardMarkup:
+    """Build direct UPI app intents from the same URI used by the QR code."""
+    if payment_uri is None:
+        with connection() as conn:
+            payment = conn.execute(
+                "SELECT upi_id_snapshot,amount,product_name_snapshot FROM payments WHERE payment_id=?",
+                (payment_id,),
+            ).fetchone()
+        if payment:
+            payment_uri = upi_uri(
+                payment["upi_id_snapshot"],
+                float(payment["amount"]),
+                payment_id,
+                payment["product_name_snapshot"] or "ViralHub",
+            )
+        else:
+            payment_uri = upi_uri("viralhub@airtel", 0, payment_id, "ViralHub")
+    query = payment_uri.partition("?")[2]
     return kb([
-        [url_button("💳 Pay with UPI", upi_redirect_url(payment_id))],
+        [url_button("🟢 Google Pay / UPI Intent", f"tez://upi/pay?{query}")],
+        [url_button("🔵 PhonePe / UPI Intent", f"phonepe://pay?{query}")],
+        [url_button("🟦 Paytm / UPI Intent", f"paytmmp://pay?{query}")],
+        [url_button("💳 Other UPI Apps / Generic UPI", payment_uri)],
         [b("📷 Scan QR", f"payment:qr:{payment_id}")],
+        [b("📸 I Have Paid", f"payment:paid:{payment_id}")],
         [b("⬅️ Back", f"product:{product_slug}")],
     ])
 
@@ -787,23 +796,9 @@ async def gateway_webhook(request: web.Request) -> web.Response:
     return web.json_response({"status": result}, status=status)
 
 
-async def upi_redirect(request: web.Request) -> web.Response:
-    try:
-        payment_id = int(request.match_info["payment_id"])
-    except (KeyError, ValueError):
-        raise web.HTTPNotFound()
-    with connection() as conn:
-        payment = conn.execute("SELECT pay.*,p.product_name FROM payments pay JOIN products p ON p.product_id=pay.product_id WHERE pay.payment_id=?", (payment_id,)).fetchone()
-    if not payment or payment["status"] != "PENDING":
-        raise web.HTTPNotFound()
-    location = upi_uri(payment["upi_id_snapshot"], float(payment["amount"]), payment_id, payment["product_name"])
-    return web.HTTPFound(location=location)
-
-
 async def start_webhook_server() -> None:
     app = web.Application()
     app.router.add_post("/payments/webhook", gateway_webhook)
-    app.router.add_get("/upi/{payment_id}", upi_redirect)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, WEBHOOK_HOST, WEBHOOK_PORT)
@@ -1009,7 +1004,7 @@ async def buy_callback(callback: CallbackQuery) -> None:
         record_analytics("payment_attempt", item["product_id"], callback.from_user.id, payment_id, float(item["price"]))
         with connection() as conn:
             payment = conn.execute(
-                "SELECT amount,upi_id_snapshot FROM payments WHERE payment_id=? AND user_id=?",
+                "SELECT amount,upi_id_snapshot,product_name_snapshot FROM payments WHERE payment_id=? AND user_id=?",
                 (payment_id, callback.from_user.id),
             ).fetchone()
         if not payment:
@@ -1022,7 +1017,8 @@ async def buy_callback(callback: CallbackQuery) -> None:
             f"\n\n💳 UPI ID: {payment['upi_id_snapshot']}\n👤 UPI Name: {upi_name_value()}"
             f"\n\n{get_setting('payment_instructions')}\n\nChoose payment method:"
         )
-        await edit(callback, text, payment_options_markup(payment_id, item["slug"]), answer=False)
+        payment_uri = upi_uri(payment["upi_id_snapshot"], float(payment["amount"]), payment_id, payment["product_name_snapshot"])
+        await edit(callback, text, payment_options_markup(payment_id, item["slug"], payment_uri), answer=False)
     except Exception:
         log.exception(
             "Buy Now callback failed: user=%s product=%s callback_data=%r",
@@ -1058,7 +1054,11 @@ async def payment_qr(callback: CallbackQuery) -> None:
         await callback.message.answer_photo(
             generate_upi_qr(payment["upi_id_snapshot"], float(payment["amount"]), payment["product_name"], payment_id),
             caption=f"📱 Scan to Pay\n\n💰 Amount: {money(payment['amount'])}\n📱 UPI: {payment['upi_id_snapshot']}\n🧾 Payment ID: {payment_id}\n\nOpening the UPI app does not verify payment.",
-            reply_markup=kb([[url_button("💳 Open UPI App", upi_redirect_url(payment_id))], [b("📸 I Have Paid", f"payment:paid:{payment_id}")], [b("🔙 Back", f"product:{payment['slug']}")]]),
+            reply_markup=payment_options_markup(
+                payment_id,
+                payment["slug"],
+                upi_uri(payment["upi_id_snapshot"], float(payment["amount"]), payment_id, payment["product_name"]),
+            ),
         )
 
 
@@ -1069,13 +1069,24 @@ async def send_upi_payment(callback: CallbackQuery, product_id: int) -> None:
         return
     payment_id = create_manual_payment_attempt(callback.from_user.id, callback.from_user.username, item)
     record_analytics("payment_attempt", item["product_id"], callback.from_user.id, payment_id, float(item["price"]))
-    upi_id = get_setting("upi_id") or "viralhub@airtel"
+    with connection() as conn:
+        payment = conn.execute(
+            "SELECT amount,upi_id_snapshot,product_name_snapshot FROM payments WHERE payment_id=? AND user_id=?",
+            (payment_id, callback.from_user.id),
+        ).fetchone()
+    if not payment:
+        await callback.answer("Payment attempt unavailable.", show_alert=True)
+        return
     await callback.answer()
     if callback.message:
         await callback.message.answer_photo(
-            generate_upi_qr(upi_id, float(item["price"]), item["product_name"], payment_id),
-            caption=f"📱 Scan to Pay\n\n💰 Amount: {money(item['price'])}\n📱 UPI: {upi_id}\n🧾 Payment ID: {payment_id}\n\nOpening the UPI app does not verify payment.",
-            reply_markup=kb([[url_button("💳 Open UPI App", upi_redirect_url(payment_id))], [b("📸 I Have Paid", f"payment:paid:{payment_id}")], [b("🔙 Back", f"product:{item['slug']}")]]),
+            generate_upi_qr(payment["upi_id_snapshot"], float(payment["amount"]), payment["product_name_snapshot"], payment_id),
+            caption=f"📱 Scan to Pay\n\n💰 Amount: {money(payment['amount'])}\n📱 UPI: {payment['upi_id_snapshot']}\n🧾 Payment ID: {payment_id}\n\nOpening the UPI app does not verify payment.",
+            reply_markup=payment_options_markup(
+                payment_id,
+                item["slug"],
+                upi_uri(payment["upi_id_snapshot"], float(payment["amount"]), payment_id, payment["product_name_snapshot"]),
+            ),
         )
 
 
