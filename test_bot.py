@@ -88,7 +88,7 @@ class BotSecurityTests(unittest.TestCase):
         self.assertEqual(product["preview_url"], "https://example.com/preview")
         self.assertEqual(product["drive_url"], "https://drive.google.com/instahub")
         self.assertIn("instahub", [row["slug"] for row in bot.catalogue_products()])
-        self.assertIn("product:instahub", [button.callback_data for row in bot.premium_menu().inline_keyboard for button in row])
+        self.assertIn(f"buy:{product['product_id']}", [button.callback_data for row in bot.premium_menu().inline_keyboard for button in row])
 
         payment_id = bot.create_manual_payment_attempt(10, "buyer", product)
         self.assertEqual(bot.approve_payment_by_admin(5099658065, payment_id), (True, "approved"))
@@ -118,24 +118,24 @@ class BotSecurityTests(unittest.TestCase):
             button
             for row in bot.premium_menu().inline_keyboard
             for button in row
-            if (button.callback_data or "").startswith("product:")
+            if (button.callback_data or "").startswith("buy:")
         ]
         self.assertEqual(
             [(button.text, button.callback_data) for button in product_buttons],
             [
-                ("🔥 BASIC PACK — ₹99", "product:basic-pack"),
-                ("💎 PREMIUM PACK — ₹199", "product:premium-pack"),
-                ("👑 ALL IN ONE PACK — ₹299", "product:all-in-one-pack"),
-                ("Test Product — ₹1", "product:test-product"),
+                ("🔥 BASIC PACK — ₹99", f"buy:{bot.catalogue_products()[0]['product_id']}"),
+                ("💎 PREMIUM PACK — ₹199", f"buy:{bot.catalogue_products()[1]['product_id']}"),
+                ("👑 ALL IN ONE PACK — ₹299", f"buy:{bot.catalogue_products()[2]['product_id']}"),
+                ("Test Product — ₹1", f"buy:{bot.catalogue_products()[3]['product_id']}"),
             ],
         )
 
-    def test_main_menu_keeps_existing_buttons_and_premium_is_separate(self) -> None:
+    def test_main_menu_opens_dynamic_products_from_buy_now(self) -> None:
         self.assertEqual(
             [(button.text, button.callback_data) for row in bot.main_menu().inline_keyboard for button in row],
             [
                 ("🎁 Free Demo", "user:demo"),
-                ("💎 Premium", "user:premium"),
+                ("💳 Buy Now", "user:premium"),
                 ("📦 My Purchases", "user:purchases"),
                 ("🎟️ Offers", "user:offers"),
                 ("👤 My Account", "user:account"),
@@ -218,18 +218,22 @@ class BotSecurityTests(unittest.TestCase):
         self.assertIn("cu=INR", uri)
         self.assertIn("tr=VH42", uri)
 
-    def test_payment_options_use_direct_intents_and_callback_for_qr(self) -> None:
+    def test_payment_options_only_show_manual_payment_controls(self) -> None:
         keyboard = bot.payment_options_markup(42, "premium")
-        urls = [row[0].url for row in keyboard.inline_keyboard[:4]]
-        self.assertTrue(urls[0].startswith("tez://upi/pay?"))
-        self.assertTrue(urls[1].startswith("phonepe://pay?"))
-        self.assertTrue(urls[2].startswith("paytmmp://pay?"))
-        self.assertTrue(urls[3].startswith("upi://pay?"))
-        self.assertNotIn("127.0.0.1", "".join(urls))
-        self.assertEqual(keyboard.inline_keyboard[4][0].callback_data, "payment:qr:42")
-        self.assertEqual(keyboard.inline_keyboard[4][0].text, "📷 Scan QR")
-        self.assertEqual(keyboard.inline_keyboard[5][0].callback_data, "payment:paid:42")
-        self.assertEqual(keyboard.inline_keyboard[6][0].callback_data, "product:premium")
+        buttons = [button for row in keyboard.inline_keyboard for button in row]
+        self.assertEqual([(button.text, button.callback_data) for button in buttons], [("📸 I Have Paid", "payment:paid:42"), ("⬅️ Back", "user:premium")])
+        self.assertFalse(any("Google Pay" in button.text or "PhonePe" in button.text or "Paytm" in button.text or "Generic UPI" in button.text for button in buttons))
+
+    def test_admin_id_requires_positive_numeric_telegram_user_id(self) -> None:
+        self.assertEqual(bot.parse_admin_id("5099658065"), 5099658065)
+        for value in (None, "", "not-a-number", "0", "-42"):
+            with self.assertRaises(ValueError):
+                bot.parse_admin_id(value)
+
+    def test_upi_qr_generation_returns_png_input_file(self) -> None:
+        qr = bot.generate_upi_qr("viralhub@airtel", 149.0, "Premium Pack", 42)
+        self.assertEqual(qr.filename, "upi_42.png")
+        self.assertTrue(qr.data.startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_buy_now_creates_pending_payment_for_the_selected_product(self) -> None:
         product = bot.catalogue_products()[1]
@@ -239,42 +243,100 @@ class BotSecurityTests(unittest.TestCase):
             data=f"buy:{product['product_id']}",
             from_user=SimpleNamespace(id=777, username="buyer"),
             answer=AsyncMock(),
-            message=SimpleNamespace(),
+            message=SimpleNamespace(answer_photo=AsyncMock()),
         )
-        with patch("bot.edit", new_callable=AsyncMock) as edit_mock:
+        with patch("bot.generate_upi_qr") as qr_mock:
             asyncio.run(bot.buy_callback(callback))
 
         callback.answer.assert_awaited_once_with()
-        edit_mock.assert_awaited_once()
-        _, text, markup = edit_mock.await_args.args
-        self.assertIn(bot.money(247.5), text)
-        self.assertEqual(markup.inline_keyboard[0][0].text, "🟢 Google Pay / UPI Intent")
-        self.assertEqual(markup.inline_keyboard[4][0].text, "📷 Scan QR")
-        self.assertEqual(markup.inline_keyboard[5][0].callback_data, f"payment:paid:{int(markup.inline_keyboard[5][0].callback_data.rsplit(':', 1)[1])}")
-        payment_id = int(markup.inline_keyboard[4][0].callback_data.rsplit(":", 1)[1])
+        callback.message.answer_photo.assert_awaited_once()
+        qr_mock.assert_called_once()
+        qr_mock.assert_called_once_with("viralhub@airtel", 247.5, product["product_name"], qr_mock.call_args.args[3])
+        caption = callback.message.answer_photo.await_args.kwargs["caption"]
+        markup = callback.message.answer_photo.await_args.kwargs["reply_markup"]
+        self.assertIn(bot.money(247.5), caption)
+        self.assertIn("UPI: viralhub@airtel", caption)
+        self.assertIn("Payment ID:", caption)
+        self.assertEqual([button.text for row in markup.inline_keyboard for button in row], ["📸 I Have Paid", "⬅️ Back"])
+        payment_id = int(markup.inline_keyboard[0][0].callback_data.rsplit(":", 1)[1])
         with bot.connection() as conn:
             payment = conn.execute(
-                "SELECT product_id,amount,status,upi_id_snapshot FROM payments WHERE payment_id=?",
+                "SELECT product_id,amount,status,upi_id_snapshot,product_name_snapshot FROM payments WHERE payment_id=?",
                 (payment_id,),
             ).fetchone()
         self.assertEqual(payment["product_id"], product["product_id"])
         self.assertEqual(payment["amount"], 247.5)
         self.assertEqual(payment["status"], "PENDING")
-        self.assertTrue(markup.inline_keyboard[0][0].url.startswith("tez://upi/pay?"))
-        self.assertIn("am=247.5", markup.inline_keyboard[0][0].url)
-        self.assertNotIn("127.0.0.1", markup.inline_keyboard[0][0].url)
+        self.assertEqual(payment["upi_id_snapshot"], "viralhub@airtel")
+        self.assertIn(bot.upi_uri("viralhub@airtel", 247.5, payment_id, product["product_name"]), bot.upi_uri("viralhub@airtel", payment["amount"], payment_id, payment["product_name_snapshot"]))
+
+    def test_each_active_product_button_opens_qr_with_its_database_price(self) -> None:
+        for index, product in enumerate(bot.catalogue_products(), start=1):
+            callback = SimpleNamespace(
+                data=f"buy:{product['product_id']}",
+                from_user=SimpleNamespace(id=800 + index, username="buyer"),
+                answer=AsyncMock(),
+                message=SimpleNamespace(answer_photo=AsyncMock()),
+            )
+            with patch("bot.generate_upi_qr") as qr_mock:
+                asyncio.run(bot.buy_callback(callback))
+
+            callback.answer.assert_awaited_once_with()
+            callback.message.answer_photo.assert_awaited_once()
+            qr_mock.assert_called_once()
+            self.assertEqual(qr_mock.call_args.args[0:3], ("viralhub@airtel", product["price"], product["product_name"]))
+            markup = callback.message.answer_photo.await_args.kwargs["reply_markup"]
+            payment_id = int(markup.inline_keyboard[0][0].callback_data.rsplit(":", 1)[1])
+            with bot.connection() as conn:
+                payment = conn.execute("SELECT product_id,amount,status FROM payments WHERE payment_id=?", (payment_id,)).fetchone()
+            self.assertEqual((payment["product_id"], payment["amount"], payment["status"]), (product["product_id"], product["price"], "PENDING"))
 
     def test_buy_now_rejects_missing_product_id_without_creating_payment(self) -> None:
         callback = SimpleNamespace(
             data="buy:not-a-product",
             from_user=SimpleNamespace(id=777, username="buyer"),
             answer=AsyncMock(),
-            message=SimpleNamespace(),
+            message=SimpleNamespace(answer_photo=AsyncMock()),
         )
         asyncio.run(bot.buy_callback(callback))
         callback.answer.assert_awaited_once_with("Product unavailable.", show_alert=True)
         with bot.connection() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0], 0)
+
+    def test_buy_now_rejects_disabled_product_without_creating_payment(self) -> None:
+        product = bot.products()[0]
+        with bot.connection() as conn:
+            conn.execute("UPDATE products SET is_active=0 WHERE product_id=?", (product["product_id"],))
+        callback = SimpleNamespace(
+            data=f"buy:{product['product_id']}",
+            from_user=SimpleNamespace(id=777, username="buyer"),
+            answer=AsyncMock(),
+            message=SimpleNamespace(),
+        )
+
+        asyncio.run(bot.buy_callback(callback))
+
+        callback.answer.assert_awaited_once_with("Product unavailable.", show_alert=True)
+        with bot.connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0], 0)
+
+    def test_i_have_paid_starts_screenshot_review_without_approving_payment(self) -> None:
+        product = bot.products()[0]
+        payment_id = bot.create_manual_payment_attempt(777, "buyer", product)
+        callback = SimpleNamespace(
+            data=f"payment:paid:{payment_id}",
+            from_user=SimpleNamespace(id=777),
+            answer=AsyncMock(),
+            message=SimpleNamespace(answer=AsyncMock()),
+        )
+
+        asyncio.run(bot.payment_paid(callback))
+
+        callback.answer.assert_awaited_once_with()
+        callback.message.answer.assert_awaited_once()
+        self.assertEqual(bot.STATE[777], ("manual_screenshot", payment_id, None))
+        with bot.connection() as conn:
+            self.assertEqual(conn.execute("SELECT status FROM payments WHERE payment_id=?", (payment_id,)).fetchone()[0], "PENDING")
 
     def test_manual_attempt_snapshots_price_and_upi(self) -> None:
         bot.set_setting("upi_id", "newupi@bank")
@@ -297,6 +359,12 @@ class BotSecurityTests(unittest.TestCase):
         self.assertTrue(bot.admin(5099658065))
         self.assertFalse(bot.admin(5099658064))
         self.assertFalse(bot.admin(None))
+
+    def test_banned_user_is_blocked_from_payment_and_content_actions(self) -> None:
+        with bot.connection() as conn:
+            conn.execute("INSERT INTO users(user_id,is_banned) VALUES(?,1)", (42,))
+        self.assertTrue(bot.user_is_banned(42))
+        self.assertFalse(bot.user_is_banned(43))
 
     def test_default_upi_display_name_is_available(self) -> None:
         self.assertEqual(bot.get_setting("upi_name") or bot.default_upi_name(), "ViralHub")
@@ -397,6 +465,16 @@ class BotSecurityTests(unittest.TestCase):
         self.assertEqual(payment["approved_by"], 5099658065)
         self.assertEqual(purchase, 1)
 
+    def test_admin_cannot_approve_automatic_gateway_payment(self) -> None:
+        product = bot.products()[0]
+        payment_id = bot.create_internal_order(10, product["product_id"], float(product["price"]))
+
+        self.assertEqual(bot.approve_payment_by_admin(5099658065, payment_id), (False, "gateway_verification_required"))
+        with bot.connection() as conn:
+            payment = conn.execute("SELECT status,gateway FROM payments WHERE payment_id=?", (payment_id,)).fetchone()
+            self.assertEqual((payment["status"], payment["gateway"]), ("PENDING", "TEST_GATEWAY"))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM purchases WHERE payment_id=?", (payment_id,)).fetchone()[0], 0)
+
     def test_manual_approval_survives_database_reinitialization_and_grants_access(self) -> None:
         product = bot.products()[0]
         payment_id = bot.create_manual_payment_attempt(10, "buyer", product)
@@ -447,6 +525,22 @@ class BotSecurityTests(unittest.TestCase):
         self.assertEqual(bot.STATE[10], ("manual_screenshot", payment_id, None))
         with bot.connection() as conn:
             self.assertEqual(conn.execute("SELECT screenshot_file_id FROM payments WHERE payment_id=?", (payment_id,)).fetchone()[0], "file-id")
+
+    def test_admin_unavailable_explains_that_admin_must_start_bot(self) -> None:
+        product = bot.products()[0]
+        payment_id = bot.create_manual_payment_attempt(10, "buyer", product)
+        bot.STATE[10] = ("manual_screenshot", payment_id, None)
+        original_send_photo = bot.bot.send_photo
+        original_send_message = bot.bot.send_message
+        bot.bot.send_photo = AsyncMock(side_effect=RuntimeError("Telegram server says - Forbidden: bot can't initiate conversation with a user"))
+        bot.bot.send_message = AsyncMock(side_effect=RuntimeError("Telegram server says - Forbidden: bot can't initiate conversation with a user"))
+        message = SimpleNamespace(from_user=SimpleNamespace(id=10), answer=AsyncMock())
+        try:
+            asyncio.run(bot.process_payment_proof(message, "file-id"))
+        finally:
+            bot.bot.send_photo = original_send_photo
+            bot.bot.send_message = original_send_message
+        self.assertIn("must open this bot and send /start", message.answer.await_args.args[0])
 
     def test_photo_proof_sends_one_admin_photo_with_controls(self) -> None:
         product = bot.products()[0]
@@ -535,6 +629,30 @@ class BotSecurityTests(unittest.TestCase):
         bot.GATEWAY_API_KEY = ""
         bot.GATEWAY_WEBHOOK_SECRET = ""
         self.assertEqual(bot.verify_gateway_webhook(b"{}", "anything"), (False, "gateway_not_configured"))
+
+    def test_provider_verification_can_be_supplied_per_request(self) -> None:
+        product = bot.products()[0]
+        payment_id = bot.create_internal_order(10, product["product_id"], 149.0)
+        with bot.connection() as conn:
+            conn.execute("UPDATE payments SET gateway_order_id=? WHERE payment_id=?", ("gateway-order", payment_id))
+            order = conn.execute("SELECT * FROM payments WHERE payment_id=?", (payment_id,)).fetchone()
+        payload = {
+            "event_id": "request-verified-event",
+            "payment": {
+                "internal_order_id": order["order_id"],
+                "gateway_order_id": "gateway-order",
+                "payment_id": "real-payment",
+                "telegram_user_id": 10,
+                "product_id": product["product_id"],
+                "amount": "149",
+                "currency": "INR",
+                "status": "captured",
+            },
+        }
+        raw = json.dumps(payload, separators=(",", ":")).encode()
+        signature = hmac.new(b"test-secret", raw, hashlib.sha256).hexdigest()
+        verified, _ = bot.verify_gateway_webhook(raw, signature, provider_verified=True)
+        self.assertTrue(verified)
 
     def test_wrong_amount_cannot_unlock(self) -> None:
         product = bot.products()[0]

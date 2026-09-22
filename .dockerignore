@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+*.sqlite3
+.bot.lock
+.git/
+.github/
+.vscode/
+test_bot.py

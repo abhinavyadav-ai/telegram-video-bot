@@ -27,6 +27,18 @@ from aiohttp import web
 import qrcode
 
 load_dotenv()
+
+
+def parse_admin_id(value: str | None) -> int:
+    try:
+        admin_id = int((value or "").strip())
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError("ADMIN_ID must be a numeric Telegram user ID") from error
+    if admin_id <= 0:
+        raise ValueError("ADMIN_ID must be a positive Telegram user ID")
+    return admin_id
+
+
 TOKEN = os.getenv("BOT_TOKEN")
 GATEWAY_NAME = os.getenv("PAYMENT_GATEWAY", "UNCONFIGURED")
 GATEWAY_API_KEY = os.getenv("PAYMENT_GATEWAY_API_KEY", "")
@@ -34,7 +46,7 @@ GATEWAY_WEBHOOK_SECRET = os.getenv("PAYMENT_GATEWAY_WEBHOOK_SECRET", "")
 WEBHOOK_HOST = os.getenv("PAYMENT_WEBHOOK_HOST", "127.0.0.1")
 WEBHOOK_PORT = int(os.getenv("PAYMENT_WEBHOOK_PORT", "8080"))
 try:
-    ADMIN_ID = int(os.getenv("ADMIN_ID", ""))
+    ADMIN_ID = parse_admin_id(os.getenv("ADMIN_ID"))
 except ValueError:
     ADMIN_ID = 0
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -482,7 +494,7 @@ def kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
 def main_menu() -> InlineKeyboardMarkup:
     return kb([
         [b("🎁 Free Demo", "user:demo")],
-        [b("💎 Premium", "user:premium"), b("📦 My Purchases", "user:purchases")],
+        [b("💳 Buy Now", "user:premium"), b("📦 My Purchases", "user:purchases")],
         [b("🎟️ Offers", "user:offers"), b("👤 My Account", "user:account")],
         [b("🎁 Refer & Earn", "user:referral"), b("ℹ️ How It Works", "user:how")],
         [b("❓ Help", "user:help")],
@@ -506,8 +518,13 @@ async def edit(callback: CallbackQuery, text: str, keyboard: InlineKeyboardMarku
     try:
         await callback.message.edit_text(text, reply_markup=keyboard)
     except TelegramBadRequest as error:
-        if "message is not modified" not in str(error).lower():
-            raise
+        details = str(error).lower()
+        if "message is not modified" in details:
+            return
+        if "there is no text in the message" in details:
+            await callback.message.edit_caption(caption=text, reply_markup=keyboard)
+            return
+        raise
 
 
 async def edit_message_text_or_caption(message: Message, text: str, keyboard: InlineKeyboardMarkup) -> None:
@@ -534,6 +551,14 @@ def record_user(message: Message) -> None:
         conn.execute("INSERT INTO users(user_id,username,first_name) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,first_name=excluded.first_name,last_seen=CURRENT_TIMESTAMP", (user.id, user.username, user.first_name))
 
 
+def user_is_banned(user_id: int | None) -> bool:
+    if user_id is None:
+        return False
+    with connection() as conn:
+        row = conn.execute("SELECT is_banned FROM users WHERE user_id=?", (user_id,)).fetchone()
+    return bool(row and row[0])
+
+
 def get_product(product_id: int) -> sqlite3.Row | None:
     with connection() as conn:
         return conn.execute("SELECT * FROM products WHERE product_id=?", (product_id,)).fetchone()
@@ -549,6 +574,8 @@ def create_internal_order(user_id: int, product_id: int, amount: float) -> int:
             ) VALUES(?,?,?,?,?,?,?,?)""",
             (internal_order_id, user_id, product_id, amount, amount, "INR", "PENDING", GATEWAY_NAME),
         )
+        if cursor.lastrowid is None:
+            raise RuntimeError("Payment order ID was not generated")
         payment_id = int(cursor.lastrowid)
         conn.execute("UPDATE payments SET payment_id=? WHERE rowid=? AND payment_id IS NULL", (payment_id, payment_id))
     log.info("Payment order created: order=%s payment_id=%s user=%s product=%s amount=%s", internal_order_id, payment_id, user_id, product_id, amount)
@@ -567,6 +594,8 @@ def create_manual_payment_attempt(user_id: int, username: str | None, item: sqli
             ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
             (internal_order_id, user_id, item["product_id"], item["price"], item["price"], "INR", "PENDING", "MANUAL_UPI", item["product_name"], username or "", upi_id),
         )
+        if cursor.lastrowid is None:
+            raise RuntimeError("Manual payment ID was not generated")
         payment_id = int(cursor.lastrowid)
         conn.execute("UPDATE payments SET payment_id=? WHERE rowid=? AND payment_id IS NULL", (payment_id, payment_id))
     log.info("Manual UPI payment created: payment_id=%s user=%s product=%s amount=%s", payment_id, user_id, item["product_id"], item["price"])
@@ -589,7 +618,7 @@ def generate_upi_qr(upi_id: str, amount: float, product_name: str, payment_id: i
     uri = upi_uri(upi_id, amount, payment_id, product_name)
     image = qrcode.make(uri)
     buffer = BytesIO()
-    image.save(buffer, format="PNG")
+    image.save(buffer, "PNG")
     return BufferedInputFile(buffer.getvalue(), filename=f"upi_{payment_id}.png")
 
 
@@ -598,32 +627,22 @@ def url_button(text: str, url: str) -> InlineKeyboardButton:
 
 
 def payment_options_markup(payment_id: int, product_slug: str, payment_uri: str | None = None) -> InlineKeyboardMarkup:
-    """Build direct UPI app intents from the same URI used by the QR code."""
-    if payment_uri is None:
-        with connection() as conn:
-            payment = conn.execute(
-                "SELECT upi_id_snapshot,amount,product_name_snapshot FROM payments WHERE payment_id=?",
-                (payment_id,),
-            ).fetchone()
-        if payment:
-            payment_uri = upi_uri(
-                payment["upi_id_snapshot"],
-                float(payment["amount"]),
-                payment_id,
-                payment["product_name_snapshot"] or "ViralHub",
-            )
-        else:
-            payment_uri = upi_uri("viralhub@airtel", 0, payment_id, "ViralHub")
-    query = payment_uri.partition("?")[2]
+    """Build the manual-payment controls shown below the generated QR code."""
     return kb([
-        [url_button("🟢 Google Pay / UPI Intent", f"tez://upi/pay?{query}")],
-        [url_button("🔵 PhonePe / UPI Intent", f"phonepe://pay?{query}")],
-        [url_button("🟦 Paytm / UPI Intent", f"paytmmp://pay?{query}")],
-        [url_button("💳 Other UPI Apps / Generic UPI", payment_uri)],
-        [b("📷 Scan QR", f"payment:qr:{payment_id}")],
         [b("📸 I Have Paid", f"payment:paid:{payment_id}")],
-        [b("⬅️ Back", f"product:{product_slug}")],
+        [b("⬅️ Back", "user:premium")],
     ])
+
+
+def admin_notification_failure_message(error: Exception) -> str:
+    details = str(error).lower()
+    if ADMIN_ID <= 0:
+        return "⚠️ Admin notifications are unavailable because ADMIN_ID is invalid."
+    if any(phrase in details for phrase in ("chat not found", "bot can't initiate conversation", "bot was blocked", "user is deactivated", "forbidden")):
+        return f"⚠️ Admin notifications are unavailable. The configured admin (Telegram ID {ADMIN_ID}) must open this bot and send /start, and unblock it if necessary."
+    if "bad request" in details:
+        return f"⚠️ Admin notifications failed because Telegram rejected the configured admin chat (ID {ADMIN_ID}). Verify that ADMIN_ID is the admin's numeric user ID, not a channel ID."
+    return "⚠️ Admin notifications failed due to a Telegram error. The technical error was logged; please contact the administrator."
 
 
 def payment_id_from_callback(data: str) -> int | None:
@@ -660,6 +679,8 @@ def approve_payment_by_admin(admin_id: int, payment_id: int) -> tuple[bool, str]
             return False, "already_rejected"
         if payment["status"] != "PENDING":
             return False, "invalid_state"
+        if payment["gateway"] != "MANUAL_UPI":
+            return False, "gateway_verification_required"
         existing_purchase = conn.execute("SELECT 1 FROM purchases WHERE payment_id=? LIMIT 1", (payment_id,)).fetchone()
         if existing_purchase:
             return False, "duplicate_purchase"
@@ -710,7 +731,7 @@ def webhook_signature_is_valid(raw_body: bytes, signature: str | None) -> bool:
     return hmac.compare_digest(expected, supplied)
 
 
-def verify_gateway_webhook(raw_body: bytes, signature: str | None) -> tuple[bool, str]:
+def verify_gateway_webhook(raw_body: bytes, signature: str | None, provider_verified: bool = False) -> tuple[bool, str]:
     """Verify a gateway event without trusting any Telegram/client value."""
     if GATEWAY_NAME == "UNCONFIGURED" or not GATEWAY_API_KEY or not GATEWAY_WEBHOOK_SECRET:
         log.warning("Gateway verification rejected: gateway is not fully configured")
@@ -746,7 +767,7 @@ def verify_gateway_webhook(raw_body: bytes, signature: str | None) -> tuple[bool
             "amount": amount == expected,
             "currency": currency == "INR" and order["currency"] == "INR",
             "captured": gateway_status in {"captured", "paid", "succeeded"},
-            "provider_verified": (gateway_order_id, gateway_payment_id) in PROVIDER_VERIFIED_PAYMENTS,
+            "provider_verified": provider_verified or (gateway_order_id, gateway_payment_id) in PROVIDER_VERIFIED_PAYMENTS,
             "not_processed": order["status"] == "PENDING",
         }
         if not all(checks.values()):
@@ -778,7 +799,7 @@ async def process_gateway_webhook(raw_body: bytes, signature: str | None) -> tup
         log.warning("Gateway provider lookup rejected payment=%s", gateway_payment_id)
         return 400, "provider_verification_failed"
     PROVIDER_VERIFIED_PAYMENTS.add((gateway_order_id, gateway_payment_id))
-    verified, result = verify_gateway_webhook(raw_body, signature)
+    verified, result = verify_gateway_webhook(raw_body, signature, provider_verified=True)
     if not verified:
         log.warning("Gateway webhook rejected: reason=%s", result)
         return 400, result
@@ -824,7 +845,7 @@ def catalogue_products() -> list[sqlite3.Row]:
 
 def premium_menu() -> InlineKeyboardMarkup:
     catalogue = catalogue_products()
-    rows = [[b(item["product_name"] + f" — {money(item['price'])}", f"product:{item['slug']}")] for item in catalogue]
+    rows = [[b(item["product_name"] + f" — {money(item['price'])}", f"buy:{item['product_id']}")] for item in catalogue]
     return kb(rows + [[b("⬅️ Back", "menu")]])
 
 
@@ -896,6 +917,9 @@ def dashboard_stats() -> str:
 @dp.message(CommandStart())
 async def start(message: Message) -> None:
     record_user(message)
+    if user_is_banned(message.from_user.id if message.from_user else None):
+        await message.answer("❌ Your account is not permitted to use this bot.")
+        return
     if maintenance_enabled() and not admin(message.from_user.id if message.from_user else None):
         await message.answer("🛠️ Bot is temporarily under maintenance.\nPlease try again later.")
         return
@@ -987,6 +1011,9 @@ async def buy_callback(callback: CallbackQuery) -> None:
     if not callback.from_user:
         await callback.answer("Unable to start payment. Please try again.", show_alert=True)
         return
+    if user_is_banned(callback.from_user.id):
+        await callback.answer("❌ Your account is not permitted to use this bot.", show_alert=True)
+        return
     try:
         prefix, raw_product_id = (callback.data or "").split(":", 1)
         if prefix != "buy":
@@ -999,6 +1026,7 @@ async def buy_callback(callback: CallbackQuery) -> None:
     if not item or not item["is_active"]:
         await callback.answer("Product unavailable.", show_alert=True)
         return
+    await callback.answer()
     try:
         payment_id = create_manual_payment_attempt(callback.from_user.id, callback.from_user.username, item)
         record_analytics("payment_attempt", item["product_id"], callback.from_user.id, payment_id, float(item["price"]))
@@ -1010,15 +1038,18 @@ async def buy_callback(callback: CallbackQuery) -> None:
         if not payment:
             raise LookupError(f"new payment {payment_id} was not found")
 
-        # Acknowledge before editing so Telegram never leaves the Buy Now button spinning.
-        await callback.answer()
-        text = (
-            f"{item['product_name']}\n\n💰 Price: {money(payment['amount'])}"
-            f"\n\n💳 UPI ID: {payment['upi_id_snapshot']}\n👤 UPI Name: {upi_name_value()}"
-            f"\n\n{get_setting('payment_instructions')}\n\nChoose payment method:"
-        )
+        text = f"{item['product_name']}\n\n💰 Price: {money(payment['amount'])}"
         payment_uri = upi_uri(payment["upi_id_snapshot"], float(payment["amount"]), payment_id, payment["product_name_snapshot"])
-        await edit(callback, text, payment_options_markup(payment_id, item["slug"], payment_uri), answer=False)
+        if callback.message:
+            await callback.message.answer_photo(
+                generate_upi_qr(payment["upi_id_snapshot"], float(payment["amount"]), payment["product_name_snapshot"], payment_id),
+                caption=(
+                    f"{text}\n\n📱 Scan QR to Pay\n\n💵 Amount: {money(payment['amount'])}"
+                    f"\n🏦 UPI: {payment['upi_id_snapshot']}\n🧾 Payment ID: {payment_id}"
+                    f"\n\n{get_setting('payment_instructions')}"
+                ),
+                reply_markup=payment_options_markup(payment_id, item["slug"], payment_uri),
+            )
     except Exception:
         log.exception(
             "Buy Now callback failed: user=%s product=%s callback_data=%r",
@@ -1026,19 +1057,28 @@ async def buy_callback(callback: CallbackQuery) -> None:
             product_id,
             callback.data,
         )
-        try:
-            await callback.answer("Unable to start payment. Please try again.", show_alert=True)
-        except TelegramBadRequest:
-            pass
+        if callback.message:
+            try:
+                await callback.message.answer("Unable to start payment. Please try again.", reply_markup=kb([[b("⬅️ Back", f"product:{item['slug']}")]]))
+            except Exception:
+                log.exception("Failed to send Buy Now fallback: user=%s product=%s", callback.from_user.id, product_id)
 
 
 @dp.callback_query(F.data.startswith("payment:submit:"))
 async def payment_submit(callback: CallbackQuery) -> None:
-    await send_upi_payment(callback, int((callback.data or "").split(":")[-1]))
+    try:
+        payment_id = int((callback.data or "").split(":")[-1])
+    except (IndexError, TypeError, ValueError):
+        await callback.answer("Payment attempt unavailable.", show_alert=True)
+        return
+    await send_upi_payment(callback, payment_id)
 
 
 @dp.callback_query(F.data.startswith("payment:qr:"))
 async def payment_qr(callback: CallbackQuery) -> None:
+    if user_is_banned(callback.from_user.id if callback.from_user else None):
+        await callback.answer("❌ Your account is not permitted to use this bot.", show_alert=True)
+        return
     try:
         payment_id = int((callback.data or "").split(":")[-1])
     except (IndexError, ValueError):
@@ -1092,6 +1132,9 @@ async def send_upi_payment(callback: CallbackQuery, product_id: int) -> None:
 
 @dp.callback_query(F.data.startswith("payment:paid:"))
 async def payment_paid(callback: CallbackQuery) -> None:
+    if user_is_banned(callback.from_user.id if callback.from_user else None):
+        await callback.answer("❌ Your account is not permitted to use this bot.", show_alert=True)
+        return
     try:
         payment_id = int((callback.data or "").split(":")[-1])
     except (IndexError, ValueError):
@@ -1163,7 +1206,9 @@ async def process_payment_proof(message: Message, file_id: str | None, media_kin
             await bot.send_message(ADMIN_ID, f"⚠️ PAYMENT SCREENSHOT ATTACHMENT FAILED\n\n{admin_caption}\n\nTelegram error: {error}", reply_markup=admin_keyboard)
         except Exception as fallback_error:
             log.exception("Failed to send admin payment fallback: payment_id=%s error=%s", payment_id, fallback_error)
-        await message.answer("⚠️ Your screenshot was saved, but Telegram could not deliver the attachment to the admin. The payment details were queued for notification; please contact support if the admin does not receive them.")
+            await message.answer(admin_notification_failure_message(fallback_error))
+            return
+        await message.answer("⚠️ Your screenshot was saved, but Telegram could not deliver the attachment. The payment details were sent to the configured admin as text.")
         return
     STATE.pop(message.from_user.id, None)
     await message.answer("⏳ Payment screenshot received.\nYour payment is pending admin verification.")
@@ -1183,6 +1228,9 @@ async def purchases(callback: CallbackQuery) -> None:
 
 @dp.callback_query(F.data.startswith("restore:"))
 async def restore(callback: CallbackQuery) -> None:
+    if user_is_banned(callback.from_user.id if callback.from_user else None):
+        await callback.answer("❌ Your account is not permitted to use this bot.", show_alert=True)
+        return
     try:
         product_id = int((callback.data or "").split(":")[-1])
     except (IndexError, ValueError):
@@ -1381,9 +1429,10 @@ async def approve_payment_callback(callback: CallbackQuery) -> None:
         )
     except Exception as exc:
         log.exception("Failed to notify user after payment approval: payment_id=%s user_id=%s", payment_id, payment["user_id"])
-    if callback.message:
+    message = callback.message
+    if isinstance(message, Message):
         try:
-            await edit_message_text_or_caption(callback.message, admin_text, kb([[b("⬅️ Back", "admin:pending")]]))
+            await edit_message_text_or_caption(message, admin_text, kb([[b("⬅️ Back", "admin:pending")]]))
         except TelegramBadRequest as exc:
             if "message is not modified" not in str(exc).lower():
                 raise
@@ -1420,7 +1469,7 @@ async def reject_payment_callback(callback: CallbackQuery) -> None:
             await bot.send_message(payment["user_id"], "❌ Payment rejected. No premium link was delivered. Please try again with a valid payment.")
         except Exception as exc:
             log.exception("Failed to notify user after payment rejection: payment_id=%s user_id=%s", payment_id, payment["user_id"])
-    if callback.message:
+    if payment and isinstance(callback.message, Message):
         try:
             await edit_message_text_or_caption(
                 callback.message,
@@ -1430,7 +1479,7 @@ async def reject_payment_callback(callback: CallbackQuery) -> None:
                 f"💵 Amount: {money(payment['amount'])}\n"
                 f"🧾 Payment ID: {payment_id}\n"
                 "❌ Status: REJECTED",
-                reply_markup=kb([[b("⬅️ Back", "admin:pending")]]),
+                kb([[b("⬅️ Back", "admin:pending")]]),
             )
         except TelegramBadRequest as exc:
             if "message is not modified" not in str(exc).lower():
@@ -1469,7 +1518,7 @@ async def payment_admin(callback: CallbackQuery) -> None:
             await bot.send_message(payment["user_id"], f"🎉 Payment Approved!\n\n💎 Product: {payment['product_name']}\n💰 Paid: {money(payment['amount'])}\n\n🔓 Your premium access is now unlocked.\n🔗 {payment['drive_url'] or 'Link not configured yet.'}")
         except Exception as exc:
             log.exception("Failed to notify user after payment approval: payment_id=%s user_id=%s", payment_id, payment["user_id"])
-        if callback.message:
+        if isinstance(callback.message, Message):
                 await edit_message_text_or_caption(
                     callback.message,
                 "💰 PAYMENT APPROVED\n\n"
@@ -1478,7 +1527,7 @@ async def payment_admin(callback: CallbackQuery) -> None:
                 f"💵 Amount: {money(payment['amount'])}\n"
                 f"🧾 Payment ID: {payment_id}\n"
                 "✅ Status: APPROVED",
-                reply_markup=kb([[b("⬅️ Back", "admin:pending")]]),
+                kb([[b("⬅️ Back", "admin:pending")]]),
             )
         await callback.answer("✅ Payment approved successfully.")
     elif action == "reject":
@@ -1490,7 +1539,7 @@ async def payment_admin(callback: CallbackQuery) -> None:
             await bot.send_message(payment["user_id"], "❌ Payment rejected. No premium link was delivered. Please try again with a valid payment.")
         except Exception as exc:
             log.exception("Failed to notify user after payment rejection: payment_id=%s user_id=%s", payment_id, payment["user_id"])
-        if callback.message:
+        if isinstance(callback.message, Message):
                 await edit_message_text_or_caption(
                     callback.message,
                 "💰 PAYMENT REJECTED\n\n"
@@ -1499,7 +1548,7 @@ async def payment_admin(callback: CallbackQuery) -> None:
                 f"💵 Amount: {money(payment['amount'])}\n"
                 f"🧾 Payment ID: {payment_id}\n"
                 "❌ Status: REJECTED",
-                reply_markup=kb([[b("⬅️ Back", "admin:pending")]]),
+                kb([[b("⬅️ Back", "admin:pending")]]),
             )
         await callback.answer("✅ Payment rejected successfully.")
     elif action == "confirm":
@@ -1665,7 +1714,11 @@ async def admin_callback(callback: CallbackQuery) -> None:
                     conn.execute("UPDATE products SET is_active=1,updated_at=CURRENT_TIMESTAMP WHERE product_id=?", (product_id,))
                 await edit(callback, "✅ Product enabled.", kb([[b("⬅️ Back", "admin:products")]]))
             elif sub == "delete":
-                await edit(callback, f"Delete {get_product(product_id)['product_name']} permanently?", kb([[b("✅ Confirm Delete", f"admin:product:delete_confirm:{product_id}"), b("❌ Cancel", "admin:products")]]))
+                item = get_product(product_id)
+                if item is None:
+                    await callback.answer("Product not found.", show_alert=True)
+                    return
+                await edit(callback, f"Delete {item['product_name']} permanently?", kb([[b("✅ Confirm Delete", f"admin:product:delete_confirm:{product_id}"), b("❌ Cancel", "admin:products")]]))
             elif sub == "delete_confirm":
                 with connection() as conn:
                     dependent = conn.execute("SELECT COUNT(*) FROM payments WHERE product_id=? UNION ALL SELECT COUNT(*) FROM purchases WHERE product_id=?", (product_id, product_id)).fetchall()
@@ -1677,6 +1730,10 @@ async def admin_callback(callback: CallbackQuery) -> None:
                     await edit(callback, "✅ Product deleted.", kb([[b("⬅️ Back", "admin:products")]]))
     elif action == "link":
         sub, product_id = data[2], int(data[3])
+        item = get_product(product_id)
+        if item is None:
+            await callback.answer("Product not found.", show_alert=True)
+            return
         if sub == "change":
             STATE[callback.from_user.id] = ("link", product_id, None)
             await edit(callback, "🔗 Send a valid Google Drive URL.", kb([[b("⬅️ Back", "admin:links")]]))
@@ -1685,7 +1742,6 @@ async def admin_callback(callback: CallbackQuery) -> None:
                 conn.execute("UPDATE products SET drive_url='',updated_at=CURRENT_TIMESTAMP WHERE product_id=?", (product_id,))
             await edit(callback, "✅ Link removed.", kb([[b("⬅️ Back", "admin:links")]]))
         else:
-            item = get_product(product_id)
             await edit(callback, f"👁️ Current link:\n{item['drive_url'] or 'Not set'}", kb([[b("⬅️ Back", "admin:links")]]))
     elif action == "maintenance":
         if data[2] != "toggle":
